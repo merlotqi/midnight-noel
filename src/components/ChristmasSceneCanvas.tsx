@@ -2,6 +2,10 @@ import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { createSkyAndAuroraSystem } from '../scene/aurora';
 import { createWinterEnvironment } from '../scene/environment';
 import { createLanternsAndOrnamentsSystem } from '../scene/lanterns';
@@ -10,15 +14,26 @@ import { createSnowAndEffectsSystem } from '../scene/snowAndEffects';
 import {
   createFrozenIceTextures,
   createRadialGlowTexture,
+  createSnowflakeAtlasTexture,
   createStarFlareTexture,
 } from '../scene/textures';
-import { ThemeId, TreeMode } from '../utils/treeMath';
+import {
+  CAMERA_PRESETS,
+  CameraMode,
+  getOptimalParticleBudget,
+  ThemeId,
+  TreeMode,
+} from '../utils/treeMath';
 import { WishLanternData } from '../utils/wishes';
 
 export interface ChristmasSceneCanvasProps {
   themeId: ThemeId;
   treeMode: TreeMode;
+  cameraMode: CameraMode;
+  fov: number;
   snowDensity: number;
+  wind: number;
+  auroraIntensity: number;
   wishes: WishLanternData[];
   selectedWishId: string | null;
   skipIntro: boolean;
@@ -47,7 +62,11 @@ function detectSoftwareWebGL(): boolean {
 export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
   themeId,
   treeMode,
+  cameraMode,
+  fov,
   snowDensity,
+  wind,
+  auroraIntensity,
   wishes,
   selectedWishId,
   skipIntro,
@@ -59,16 +78,23 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
 
-  // Store mutable React state/callbacks in refs so WebGLRenderer mounts exactly once
   const stateRef = useRef({
     themeId,
     treeMode,
+    cameraMode,
+    fov,
     snowDensity,
+    wind,
+    auroraIntensity,
     selectedWishId,
   });
   stateRef.current.themeId = themeId;
   stateRef.current.treeMode = treeMode;
+  stateRef.current.cameraMode = cameraMode;
+  stateRef.current.fov = fov;
   stateRef.current.snowDensity = snowDensity;
+  stateRef.current.wind = wind;
+  stateRef.current.auroraIntensity = auroraIntensity;
   stateRef.current.selectedWishId = selectedWishId;
 
   const callbacksRef = useRef({
@@ -81,6 +107,8 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
 
   const lanternSyncRef = useRef<((next: WishLanternData[]) => void) | null>(null);
   const lanternSelectRef = useRef<((id: string | null) => void) | null>(null);
+  const cameraModeApplyRef = useRef<((mode: CameraMode) => void) | null>(null);
+  const fovApplyRef = useRef<((nextFov: number) => void) | null>(null);
 
   useEffect(() => {
     lanternSyncRef.current?.(wishes);
@@ -89,6 +117,14 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
   useEffect(() => {
     lanternSelectRef.current?.(selectedWishId);
   }, [selectedWishId]);
+
+  useEffect(() => {
+    cameraModeApplyRef.current?.(cameraMode);
+  }, [cameraMode]);
+
+  useEffect(() => {
+    fovApplyRef.current?.(fov);
+  }, [fov]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -119,7 +155,7 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
     renderer.setSize(width, height);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.12;
+    renderer.toneMappingExposure = 1.04;
     renderer.shadowMap.enabled = false;
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
@@ -127,65 +163,104 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
     renderer.domElement.setAttribute('data-testid', 'christmas-webgl-canvas');
     container.appendChild(renderer.domElement);
 
-    // Scene, Fog & Studio Environment Reflections
+    // Deep crisp alpine midnight atmosphere (zero cyan light-pollution fog wash)
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#050814');
-    scene.fog = new THREE.FogExp2(0x060b18, 0.019);
+    scene.background = new THREE.Color('#030816');
+    scene.fog = new THREE.FogExp2(0x091529, 0.0155);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
     scene.environment = envTarget.texture;
-    scene.environmentIntensity = 0.26;
+    scene.environmentIntensity = 0.16;
     pmremGenerator.dispose();
 
-    // Camera framed majestically on the particle tree & frozen lake reflection
+    // Camera with full preview freedom (wide zoom, full pan, smooth mode presets, Free Cam flight)
     const isNarrow = width < 640;
-    const camera = new THREE.PerspectiveCamera(isNarrow ? 52 : 45, width / height, 0.1, 160);
-    const initialDist = isNarrow ? 21.8 : 14.8;
-    camera.position.set(0, isNarrow ? 5.6 : 4.9, initialDist);
+    const initialFov = isNarrow ? Math.min(72, stateRef.current.fov + 8) : stateRef.current.fov;
+    const camera = new THREE.PerspectiveCamera(initialFov, width / height, 0.1, 200);
+    const orbitPreset = CAMERA_PRESETS.orbit;
+    camera.position.set(
+      orbitPreset.position[0],
+      isNarrow ? 4.8 : orbitPreset.position[1],
+      isNarrow ? 21.5 : orbitPreset.position[2]
+    );
 
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(0, isNarrow ? 3.8 : 4.15, 0);
-    controls.enablePan = false;
+    controls.target.set(
+      orbitPreset.target[0],
+      isNarrow ? 3.7 : orbitPreset.target[1],
+      orbitPreset.target[2]
+    );
+    controls.enablePan = true;
+    controls.screenSpacePanning = true;
+    controls.panSpeed = 0.85;
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.055;
-    controls.rotateSpeed = 0.72;
-    controls.zoomSpeed = 0.85;
-    controls.minDistance = 7.2;
-    controls.maxDistance = 26.0;
-    controls.minPolarAngle = 0.25;
-    controls.maxPolarAngle = Math.PI * 0.485; // Keep camera gracefully above the frozen ice
+    controls.rotateSpeed = 0.78;
+    controls.zoomSpeed = 0.95;
+    controls.minDistance = 3.5;
+    controls.maxDistance = 44.0;
+    controls.minPolarAngle = 0.08;
+    controls.maxPolarAngle = Math.PI * 0.495;
     controls.update();
 
-    // Warm/cool 3-point midnight winter lighting rig
-    const hemiLight = new THREE.HemisphereLight('#7dd3fc', '#070e1d', 0.55);
+    // Calibrated Post-Processing Bloom (high threshold = zero light-pollution wash on dark sky/woods)
+    let composer: EffectComposer | null = null;
+    let bloomPass: UnrealBloomPass | null = null;
+    if (!isSoftwareGl) {
+      composer = new EffectComposer(renderer);
+      composer.setPixelRatio(pixelRatio);
+      composer.setSize(width, height);
+      composer.addPass(new RenderPass(scene, camera));
+
+      bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(width, height),
+        0.65, // calibrated crisp strength
+        0.52, // tight radius
+        0.62 // high threshold — blooms only star, ribbon core, sparkles, gifts, lanterns
+      );
+      composer.addPass(bloomPass);
+      composer.addPass(new OutputPass());
+    }
+
+    // Natural crisp alpine moonlight 3-point rig so snow-laden pine boughs read richly
+    const hemiLight = new THREE.HemisphereLight('#9ec5f0', '#071224', 0.62);
     scene.add(hemiLight);
 
-    const moonKeyLight = new THREE.DirectionalLight('#dbeafe', 0.95);
-    moonKeyLight.position.set(-10, 18, 12);
+    const moonKeyLight = new THREE.DirectionalLight('#d8e9ff', 1.15);
+    moonKeyLight.position.set(-14, 24, 16);
     scene.add(moonKeyLight);
 
-    const warmRimLight = new THREE.DirectionalLight('#fbbf24', 0.55);
-    warmRimLight.position.set(11, 9, -12);
-    scene.add(warmRimLight);
+    const coolBackRim = new THREE.DirectionalLight('#6da8e0', 0.45);
+    coolBackRim.position.set(16, 12, -18);
+    scene.add(coolBackRim);
 
-    // Procedural Textures
+    // 100% Procedural Canvas Textures
     const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
-    const glowTexture = createRadialGlowTexture(128, 2.2);
-    const starFlareTexture = createStarFlareTexture(256);
+    const glowTexture = createRadialGlowTexture(128, 2.8);
+    const snowAtlasTexture = createSnowflakeAtlasTexture(128);
+    const starFlareTexture = createStarFlareTexture(512);
     const iceTextures = createFrozenIceTextures(maxAnisotropy);
+
+    const { treeCount, snowCount } = getOptimalParticleBudget(width, pixelRatio);
 
     // Subsystems
     const skyAurora = createSkyAndAuroraSystem(pixelRatio);
-    const environment = createWinterEnvironment(iceTextures, glowTexture);
+    const environment = createWinterEnvironment(iceTextures, glowTexture, maxAnisotropy);
     const particleTree = createParticleTreeSystem(
       glowTexture,
       starFlareTexture,
       pixelRatio,
+      treeCount,
       skipIntro
     );
-    const snowEffects = createSnowAndEffectsSystem(glowTexture, pixelRatio);
-    const lanternsSystem = createLanternsAndOrnamentsSystem(glowTexture, isSoftwareGl);
+    const snowEffects = createSnowAndEffectsSystem(
+      glowTexture,
+      snowAtlasTexture,
+      pixelRatio,
+      snowCount
+    );
+    const lanternsSystem = createLanternsAndOrnamentsSystem(glowTexture, isSoftwareGl, pixelRatio);
 
     scene.add(skyAurora.group);
     scene.add(environment.group);
@@ -198,9 +273,64 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
     lanternSyncRef.current = (next) => lanternsSystem.syncWishes(next);
     lanternSelectRef.current = (id) => lanternsSystem.setSelectedWishId(id);
 
+    // Camera transition state (smooth damped preset glides, cancelled immediately on user drag)
+    const transitionPos = new THREE.Vector3();
+    const transitionTarget = new THREE.Vector3();
+    let isTransitioning = false;
+    let cinematicAngle = 0.2;
+
+    const applyCameraMode = (mode: CameraMode) => {
+      const preset = CAMERA_PRESETS[mode];
+      const narrowNow = (container.clientWidth || window.innerWidth) < 640;
+      const distBoost = narrowNow && mode !== 'top-down' ? 1.32 : 1.0;
+
+      if (mode === 'cinematic') {
+        cinematicAngle = Math.atan2(camera.position.x, camera.position.z);
+        isTransitioning = false;
+        return;
+      }
+
+      transitionPos.set(
+        preset.position[0] * distBoost,
+        preset.position[1],
+        preset.position[2] * distBoost
+      );
+      transitionTarget.set(preset.target[0], preset.target[1], preset.target[2]);
+      isTransitioning = true;
+    };
+
+    cameraModeApplyRef.current = applyCameraMode;
+    fovApplyRef.current = (nextFov: number) => {
+      const narrowNow = (container.clientWidth || window.innerWidth) < 640;
+      camera.fov = narrowNow ? Math.min(82, nextFov + 8) : nextFov;
+      camera.updateProjectionMatrix();
+    };
+
+    const onControlsStart = () => {
+      isTransitioning = false;
+    };
+    controls.addEventListener('start', onControlsStart);
+
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
     }
+
+    // Free Cam keyboard navigation state (WASD / Arrows + Q/E + Shift boost)
+    const pressedKeys = new Set<string>();
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      pressedKeys.add(e.code);
+      if (stateRef.current.cameraMode === 'free') {
+        isTransitioning = false;
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      pressedKeys.delete(e.code);
+    };
+    const onWindowBlur = () => {
+      pressedKeys.clear();
+    };
 
     // Pre-allocated scratch helpers (zero GC in render loop)
     const raycaster = new THREE.Raycaster();
@@ -208,19 +338,15 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
     const cursorPlane = new THREE.Plane();
     const cursorHit = new THREE.Vector3();
     const camDir = new THREE.Vector3();
+    const camForwardFlat = new THREE.Vector3();
     const camRight = new THREE.Vector3();
-    const camUp = new THREE.Vector3();
-    const parallaxOffset = new THREE.Vector3();
-    const baseTarget = new THREE.Vector3(0, 4.15, 0);
-    const desiredTarget = new THREE.Vector3(0, 4.15, 0);
+    const moveDelta = new THREE.Vector3();
+    const worldUp = new THREE.Vector3(0, 1, 0);
+    const treeCenterTarget = new THREE.Vector3(0, 3.8, 0);
 
     let pointerDownX = 0;
     let pointerDownY = 0;
     let isDraggingOrbit = false;
-    let parallaxTargetX = 0;
-    let parallaxTargetY = 0;
-    let parallaxSmoothX = 0;
-    let parallaxSmoothY = 0;
     let lastHoverCheck = 0;
     let contextLost = false;
 
@@ -238,18 +364,14 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
 
     const onPointerMove = (e: PointerEvent) => {
       updateNdc(e.clientX, e.clientY);
-      parallaxTargetX = pointerNdc.x;
-      parallaxTargetY = pointerNdc.y;
 
-      // Project cursor onto a plane facing the camera through the tree center for stardust & snow repulsion
       camera.getWorldDirection(camDir);
-      cursorPlane.setFromNormalAndCoplanarPoint(camDir, baseTarget);
+      cursorPlane.setFromNormalAndCoplanarPoint(camDir, treeCenterTarget);
       raycaster.setFromCamera(pointerNdc, camera);
       if (raycaster.ray.intersectPlane(cursorPlane, cursorHit)) {
         snowEffects.setCursorWorldPosition(cursorHit, true);
       }
 
-      // Throttled hover cursor feedback over clickable lanterns & tree
       const now = performance.now();
       if (!isDraggingOrbit && now - lastHoverCheck > 70) {
         lastHoverCheck = now;
@@ -262,20 +384,17 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
 
     const onPointerLeave = () => {
       snowEffects.setCursorWorldPosition(null, false);
-      parallaxTargetX = 0;
-      parallaxTargetY = 0;
       isDraggingOrbit = false;
     };
 
     const onPointerUp = (e: PointerEvent) => {
       isDraggingOrbit = false;
       const distMoved = Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY);
-      if (distMoved > 6) return; // Was an orbit drag, not a click
+      if (distMoved > 6) return;
 
       updateNdc(e.clientX, e.clientY);
       raycaster.setFromCamera(pointerNdc, camera);
 
-      // Priority 1: Check interactive floating wishing lanterns
       const lanternHits = raycaster.intersectObjects(lanternsSystem.getInteractableProxies(), false);
       if (lanternHits.length > 0) {
         const wishId = lanternHits[0].object.userData.wishId as string | undefined;
@@ -285,7 +404,6 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
         }
       }
 
-      // Priority 2: Click anywhere on the tree to trigger light shimmer wave + firework burst
       const treeHits = raycaster.intersectObject(particleTree.hitProxy, false);
       if (treeHits.length > 0) {
         particleTree.triggerShimmerWave();
@@ -297,7 +415,6 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
         return;
       }
 
-      // Clicked empty night sky — dismiss wish tooltip if open
       if (stateRef.current.selectedWishId) {
         callbacksRef.current.onSelectWish(null);
       }
@@ -307,17 +424,15 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
       const w = container.clientWidth || window.innerWidth;
       const h = container.clientHeight || window.innerHeight;
       const narrow = w < 640;
-      camera.fov = narrow ? 52 : 45;
+      camera.fov = narrow ? Math.min(82, stateRef.current.fov + 8) : stateRef.current.fov;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
-      // Adjust camera distance smoothly when crossing desktop <-> mobile breakpoint
-      const currentDist = camera.position.distanceTo(controls.target);
-      const targetDist = narrow ? 21.8 : 14.8;
-      if (Math.abs(currentDist - targetDist) > 3.5) {
-        const dir = camera.position.clone().sub(controls.target).normalize();
-        camera.position.copy(controls.target).addScaledVector(dir, targetDist);
-        controls.update();
+      if (composer) {
+        composer.setSize(w, h);
+      }
+      if (bloomPass) {
+        bloomPass.resolution.set(w, h);
       }
     };
 
@@ -337,8 +452,11 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
     domEl.addEventListener('webglcontextlost', onContextLost);
     domEl.addEventListener('webglcontextrestored', onContextRestored);
     window.addEventListener('resize', onResize);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
 
-    // Frame-rate independent animation loop with software-WebGL afterDraw pacing
+    // Frame-rate independent render loop
     let disposed = false;
     let frameId = 0;
     let lastTime = performance.now();
@@ -378,34 +496,98 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
       elapsed += delta;
 
       if (!contextLost) {
-        const { themeId: curTheme, treeMode: curMode, snowDensity: curSnow, selectedWishId: curWishId } =
-          stateRef.current;
+        const {
+          themeId: curTheme,
+          treeMode: curMode,
+          cameraMode: curCamMode,
+          snowDensity: curSnow,
+          wind: curWind,
+          auroraIntensity: curAurora,
+          selectedWishId: curWishId,
+        } = stateRef.current;
 
-        // Gentle mouse/touch parallax tilt on camera target (never fights user orbit)
-        if (!isDraggingOrbit) {
-          parallaxSmoothX = THREE.MathUtils.damp(parallaxSmoothX, parallaxTargetX, 3.0, delta);
-          parallaxSmoothY = THREE.MathUtils.damp(parallaxSmoothY, parallaxTargetY, 3.0, delta);
-          camRight.setFromMatrixColumn(camera.matrixWorld, 0);
-          camUp.setFromMatrixColumn(camera.matrixWorld, 1);
-          parallaxOffset
-            .copy(camRight)
-            .multiplyScalar(parallaxSmoothX * 0.55)
-            .addScaledVector(camUp, parallaxSmoothY * 0.35);
-          desiredTarget.copy(baseTarget).add(parallaxOffset);
-          controls.target.lerp(desiredTarget, 1 - Math.exp(-4.0 * delta));
+        // 1. Smooth damped camera mode transitions (cancelled immediately if user drags)
+        if (isTransitioning) {
+          const tAlpha = 1 - Math.exp(-4.6 * delta);
+          camera.position.lerp(transitionPos, tAlpha);
+          controls.target.lerp(transitionTarget, tAlpha);
+          if (
+            camera.position.distanceToSquared(transitionPos) < 0.006 &&
+            controls.target.distanceToSquared(transitionTarget) < 0.006
+          ) {
+            camera.position.copy(transitionPos);
+            controls.target.copy(transitionTarget);
+            isTransitioning = false;
+          }
+        } else if (curCamMode === 'cinematic' && !isDraggingOrbit) {
+          // 2. Cinematic smooth sweeping crane orbit showcasing tree, lake reflection & snow forest
+          cinematicAngle += delta * 0.17;
+          const sweepRadius = 15.2 + Math.sin(elapsed * 0.25) * 2.4;
+          const sweepY = 4.2 + Math.sin(elapsed * 0.34) * 1.45;
+          const targetCamX = Math.sin(cinematicAngle) * sweepRadius;
+          const targetCamZ = Math.cos(cinematicAngle) * sweepRadius;
+          const cLerp = 1 - Math.exp(-2.8 * delta);
+          camera.position.x = THREE.MathUtils.lerp(camera.position.x, targetCamX, cLerp);
+          camera.position.y = THREE.MathUtils.lerp(camera.position.y, sweepY, cLerp);
+          camera.position.z = THREE.MathUtils.lerp(camera.position.z, targetCamZ, cLerp);
+          controls.target.lerp(treeCenterTarget, cLerp);
+        } else if (curCamMode === 'free' && pressedKeys.size > 0) {
+          // 3. Free Cam WASD / Arrows + Q/E smooth 3D flight across lake & pine woods
+          const speed = (pressedKeys.has('ShiftLeft') || pressedKeys.has('ShiftRight') ? 13.5 : 7.5) * delta;
+          camera.getWorldDirection(camDir);
+          camForwardFlat.set(camDir.x, 0, camDir.z);
+          if (camForwardFlat.lengthSq() > 1e-5) camForwardFlat.normalize();
+          camRight.crossVectors(camForwardFlat, worldUp).normalize();
+
+          moveDelta.set(0, 0, 0);
+          if (pressedKeys.has('KeyW') || pressedKeys.has('ArrowUp')) moveDelta.add(camForwardFlat);
+          if (pressedKeys.has('KeyS') || pressedKeys.has('ArrowDown')) moveDelta.sub(camForwardFlat);
+          if (pressedKeys.has('KeyD') || pressedKeys.has('ArrowRight')) moveDelta.add(camRight);
+          if (pressedKeys.has('KeyA') || pressedKeys.has('ArrowLeft')) moveDelta.sub(camRight);
+          if (pressedKeys.has('KeyE')) moveDelta.y += 1;
+          if (pressedKeys.has('KeyQ')) moveDelta.y -= 1;
+
+          if (moveDelta.lengthSq() > 0) {
+            moveDelta.normalize().multiplyScalar(speed);
+            camera.position.add(moveDelta);
+            controls.target.add(moveDelta);
+            // Keep camera gracefully above the frozen lake ice and inside the alpine valley
+            if (camera.position.y < 0.75) {
+              const lift = 0.75 - camera.position.y;
+              camera.position.y += lift;
+              controls.target.y += lift;
+            }
+            const horizDist = Math.hypot(camera.position.x, camera.position.z);
+            if (horizDist > 36) {
+              const clampScale = 36 / horizDist;
+              camera.position.x *= clampScale;
+              camera.position.z *= clampScale;
+            }
+          }
         }
 
         controls.update();
 
-        skyAurora.update(elapsed, delta, curTheme);
-        environment.update(elapsed, delta, curTheme);
+        const cameraAzimuth = Math.atan2(camera.position.x, camera.position.z);
         particleTree.update(elapsed, delta, curTheme, curMode);
-        snowEffects.update(elapsed, delta, curSnow, curTheme);
+        const waveBoost = particleTree.getWaveBoost();
+
+        skyAurora.update(elapsed, delta, curTheme, cameraAzimuth, curAurora);
+        environment.update(elapsed, delta, curTheme, waveBoost);
+        snowEffects.update(elapsed, delta, curSnow, curWind, curTheme);
         lanternsSystem.update(elapsed, delta, curTheme);
 
-        renderer.render(scene, camera);
+        if (bloomPass) {
+          bloomPass.strength = 0.65 + waveBoost * 0.22;
+        }
 
-        // Update floating Wish Tooltip screen position directly on DOM ref (zero 60Hz setState)
+        if (composer && !isSoftwareGl) {
+          composer.render();
+        } else {
+          renderer.render(scene, camera);
+        }
+
+        // Track floating Wish Tooltip via direct DOM transform
         const tipEl = tooltipRef.current;
         if (tipEl && curWishId) {
           const vw = container.clientWidth || window.innerWidth;
@@ -428,18 +610,14 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
       }
     };
 
-    // Start render loop
-    if (isSoftwareGl) {
-      frameId = window.requestAnimationFrame(tick);
-    } else {
-      frameId = window.requestAnimationFrame(tick);
-    }
+    frameId = window.requestAnimationFrame(tick);
 
     return () => {
       disposed = true;
       window.cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
 
+      controls.removeEventListener('start', onControlsStart);
       domEl.removeEventListener('pointerdown', onPointerDown);
       domEl.removeEventListener('pointermove', onPointerMove);
       domEl.removeEventListener('pointerleave', onPointerLeave);
@@ -447,17 +625,23 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
       domEl.removeEventListener('webglcontextlost', onContextLost);
       domEl.removeEventListener('webglcontextrestored', onContextRestored);
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
 
       controls.dispose();
+      composer?.dispose();
       skyAurora.dispose();
       environment.dispose();
       particleTree.dispose();
       snowEffects.dispose();
       lanternsSystem.dispose();
       glowTexture.dispose();
+      snowAtlasTexture.dispose();
       starFlareTexture.dispose();
       iceTextures.bumpMap.dispose();
       iceTextures.roughnessMap.dispose();
+      iceTextures.normalMap.dispose();
       envTarget.dispose();
       renderer.dispose();
 
@@ -466,6 +650,8 @@ export const ChristmasSceneCanvas: React.FC<ChristmasSceneCanvasProps> = ({
       }
       lanternSyncRef.current = null;
       lanternSelectRef.current = null;
+      cameraModeApplyRef.current = null;
+      fovApplyRef.current = null;
     };
     // Mount WebGLRenderer once per component lifecycle
     // eslint-disable-next-line react-hooks/exhaustive-deps

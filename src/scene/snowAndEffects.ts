@@ -11,33 +11,78 @@ export interface SnowAndEffectsSystem {
   group: THREE.Group;
   setCursorWorldPosition: (pos: THREE.Vector3 | null, moved: boolean) => void;
   spawnFireworkBurst: (origin: THREE.Vector3, themeId: ThemeId) => void;
-  update: (elapsed: number, delta: number, snowDensity: number, themeId: ThemeId) => void;
+  update: (elapsed: number, delta: number, snowDensity: number, wind: number, themeId: ThemeId) => void;
   dispose: () => void;
 }
 
+// Custom 2-variety Snowflake Shader:
+// - Variant 0 (left atlas tile): rotating 6-point crystalline snowflake
+// - Variant 1 (right atlas tile): soft circular depth-of-field bokeh glow
+// Plus subtle warm rim-light illumination when drifting near the Christmas tree
 const SNOW_VERTEX_SHADER = /* glsl */ `
+  uniform float uTime;
   uniform float uPixelRatio;
+  uniform vec3 uTreeCenter;
+  uniform vec3 uTreeGlowColor;
+
   attribute float aSize;
   attribute float aOpacity;
+  attribute float aVariant;
+  attribute float aRotation;
+  attribute float aSpinSpeed;
+
   varying float vOpacity;
+  varying float vVariant;
+  varying float vAngle;
+  varying vec3 vTint;
 
   void main() {
-    vOpacity = aOpacity;
-    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = clamp(aSize * uPixelRatio * (110.0 / max(1.0, -mvPos.z)), 1.5, 28.0);
+    vVariant = aVariant;
+    vAngle = aRotation + uTime * aSpinSpeed;
+
+    vec4 worldPos = modelMatrix * vec4(position, 1.0);
+    // Subtle warm golden rim light when snowflake passes near the Christmas tree
+    float distToTree = length((worldPos.xyz - uTreeCenter) * vec3(1.0, 0.58, 1.0));
+    float treeWarmth = smoothstep(6.2, 1.4, distToTree);
+
+    vec3 iceCool = vec3(0.84, 0.92, 1.0);
+    vTint = mix(iceCool, mix(uTreeGlowColor, vec3(1.0, 0.96, 0.88), 0.35), treeWarmth * 0.65);
+    vOpacity = aOpacity * (1.0 + treeWarmth * 0.22);
+
+    vec4 mvPos = viewMatrix * worldPos;
+    float depth = max(1.4, -mvPos.z);
+    // Softly fade ultra-close flakes so they never form distracting lens blotches
+    float nearFade = smoothstep(1.6, 4.2, depth);
+    vOpacity *= nearFade;
+
+    float maxPx = aVariant > 0.5 ? 24.0 : 18.0;
+    gl_PointSize = clamp(aSize * uPixelRatio * (104.0 / depth), 1.5, maxPx);
     gl_Position = projectionMatrix * mvPos;
   }
 `;
 
 const SNOW_FRAGMENT_SHADER = /* glsl */ `
-  uniform sampler2D uSprite;
+  uniform sampler2D uSnowAtlas;
   varying float vOpacity;
+  varying float vVariant;
+  varying float vAngle;
+  varying vec3 vTint;
 
   void main() {
-    vec4 tex = texture2D(uSprite, gl_PointCoord);
+    vec2 centered = gl_PointCoord - vec2(0.5);
+    float c = cos(vAngle);
+    float s = sin(vAngle);
+    vec2 rotUv = vec2(centered.x * c - centered.y * s, centered.x * s + centered.y * c) + vec2(0.5);
+
+    if (rotUv.x < 0.0 || rotUv.x > 1.0 || rotUv.y < 0.0 || rotUv.y > 1.0) discard;
+
+    // Sample left tile [0..0.5] for crystalline 6-point flake, right tile [0.5..1.0] for DOF bokeh
+    vec2 atlasUv = vec2(rotUv.x * 0.5 + (vVariant > 0.5 ? 0.5 : 0.0), rotUv.y);
+    vec4 tex = texture2D(uSnowAtlas, atlasUv);
     float a = tex.a * vOpacity;
-    if (a < 0.02) discard;
-    gl_FragColor = vec4(vec3(0.91, 0.96, 1.0), a);
+    if (a < 0.015) discard;
+
+    gl_FragColor = vec4(vTint, a);
   }
 `;
 
@@ -53,7 +98,7 @@ const SPARK_VERTEX_SHADER = /* glsl */ `
     vAlpha = aAlpha;
     vColor = aColor;
     vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = clamp(aSize * uPixelRatio * (125.0 / max(1.0, -mvPos.z)), 1.0, 34.0);
+    gl_PointSize = clamp(aSize * uPixelRatio * (112.0 / max(1.0, -mvPos.z)), 1.0, 26.0);
     gl_Position = projectionMatrix * mvPos;
   }
 `;
@@ -73,26 +118,32 @@ const SPARK_FRAGMENT_SHADER = /* glsl */ `
 
 export function createSnowAndEffectsSystem(
   glowTexture: THREE.Texture,
-  pixelRatio: number
+  snowAtlasTexture: THREE.Texture,
+  pixelRatio: number,
+  maxSnowCount: number
 ): SnowAndEffectsSystem {
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
   const rand = createSeededRandom(998877);
 
   // =========================================================================
-  // 1. 3D Falling Snow with varying depth, wind drift & cursor repulsion
+  // 1. Realistic 3D Snowfall: 6-point crystals + crisp subtle DOF bokeh + wind
   // =========================================================================
-  const MAX_SNOW = 1800;
-  const SNOW_BOUNDS_XZ = 24;
-  const SNOW_TOP_Y = 17.5;
-  const SNOW_BOTTOM_Y = 0.05;
+  const MAX_SNOW = maxSnowCount;
+  const SNOW_BOUNDS_XZ = 26;
+  const SNOW_TOP_Y = 18.0;
+  const SNOW_BOTTOM_Y = 0.06;
 
   const snowPos = new Float32Array(MAX_SNOW * 3);
-  const snowVel = new Float32Array(MAX_SNOW * 3); // Extra velocity from cursor repulsion
+  const snowVel = new Float32Array(MAX_SNOW * 3);
   const snowBaseFall = new Float32Array(MAX_SNOW);
   const snowDriftPhase = new Float32Array(MAX_SNOW);
+  const snowDriftFreq = new Float32Array(MAX_SNOW);
   const snowSizes = new Float32Array(MAX_SNOW);
   const snowOpacities = new Float32Array(MAX_SNOW);
+  const snowVariants = new Float32Array(MAX_SNOW);
+  const snowRotations = new Float32Array(MAX_SNOW);
+  const snowSpinSpeeds = new Float32Array(MAX_SNOW);
 
   for (let i = 0; i < MAX_SNOW; i++) {
     const i3 = i * 3;
@@ -100,12 +151,24 @@ export function createSnowAndEffectsSystem(
     snowPos[i3 + 1] = SNOW_BOTTOM_Y + rand() * (SNOW_TOP_Y - SNOW_BOTTOM_Y);
     snowPos[i3 + 2] = (rand() - 0.5) * SNOW_BOUNDS_XZ * 2;
 
-    snowBaseFall[i] = 0.55 + rand() * 0.95;
+    snowBaseFall[i] = 0.42 + rand() * 0.85;
     snowDriftPhase[i] = rand() * Math.PI * 2;
-    // Varying depth / bokeh sizes (some soft close flakes, many crisp distant flakes)
-    const isBokehFlake = rand() < 0.18;
-    snowSizes[i] = isBokehFlake ? 2.1 + rand() * 1.8 : 0.65 + rand() * 1.15;
-    snowOpacities[i] = isBokehFlake ? 0.34 + rand() * 0.25 : 0.45 + rand() * 0.48;
+    snowDriftFreq[i] = 0.55 + rand() * 0.85;
+    snowRotations[i] = rand() * Math.PI * 2;
+
+    // 62% delicate crystalline 6-point flakes, 38% subtle soft bokeh dots
+    const isBokeh = rand() < 0.38;
+    snowVariants[i] = isBokeh ? 1.0 : 0.0;
+    if (isBokeh) {
+      const isCloseBokeh = rand() < 0.18;
+      snowSizes[i] = isCloseBokeh ? 1.55 + rand() * 1.15 : 0.72 + rand() * 0.95;
+      snowOpacities[i] = isCloseBokeh ? 0.18 + rand() * 0.14 : 0.28 + rand() * 0.28;
+      snowSpinSpeeds[i] = (rand() - 0.5) * 0.3;
+    } else {
+      snowSizes[i] = 0.9 + rand() * 0.95;
+      snowOpacities[i] = 0.46 + rand() * 0.34;
+      snowSpinSpeeds[i] = (rand() - 0.5) * 1.45;
+    }
   }
 
   const snowGeo = new THREE.BufferGeometry();
@@ -114,14 +177,21 @@ export function createSnowAndEffectsSystem(
   snowGeo.setAttribute('position', snowPosAttr);
   snowGeo.setAttribute('aSize', new THREE.BufferAttribute(snowSizes, 1));
   snowGeo.setAttribute('aOpacity', new THREE.BufferAttribute(snowOpacities, 1));
+  snowGeo.setAttribute('aVariant', new THREE.BufferAttribute(snowVariants, 1));
+  snowGeo.setAttribute('aRotation', new THREE.BufferAttribute(snowRotations, 1));
+  snowGeo.setAttribute('aSpinSpeed', new THREE.BufferAttribute(snowSpinSpeeds, 1));
 
+  const initPalette = THEME_PALETTES['classic-gold'];
   const snowMat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
     uniforms: {
+      uTime: { value: 0 },
       uPixelRatio: { value: pixelRatio },
-      uSprite: { value: glowTexture },
+      uSnowAtlas: { value: snowAtlasTexture },
+      uTreeCenter: { value: new THREE.Vector3(0, 4.2, 0) },
+      uTreeGlowColor: { value: new THREE.Color(...initPalette.primary) },
     },
     vertexShader: SNOW_VERTEX_SHADER,
     fragmentShader: SNOW_FRAGMENT_SHADER,
@@ -213,8 +283,8 @@ export function createSnowAndEffectsSystem(
   group.add(fwPoints);
   disposables.push(fwGeo);
 
-  // Cursor state (zero-GC pre-allocated Vector3)
   const cursorWorld = new THREE.Vector3();
+  const targetGlowColor = new THREE.Color();
   let cursorActive = false;
   let currentTheme: ThemeId = 'classic-gold';
 
@@ -235,7 +305,7 @@ export function createSnowAndEffectsSystem(
       const maxL = 0.55 + Math.random() * 0.65;
       trailLife[idx] = maxL;
       trailMaxLife[idx] = maxL;
-      trailSize[idx] = 0.85 + Math.random() * 1.4;
+      trailSize[idx] = 0.85 + Math.random() * 1.35;
       trailAlpha[idx] = 0.95;
 
       const useWarm = Math.random() < 0.7;
@@ -261,29 +331,28 @@ export function createSnowAndEffectsSystem(
     },
     spawnFireworkBurst(origin: THREE.Vector3, themeId: ThemeId) {
       const palette = THEME_PALETTES[themeId];
-      const burstCount = 110;
+      const burstCount = 120;
       for (let k = 0; k < burstCount; k++) {
         const idx = fwCursor;
         fwCursor = (fwCursor + 1) % MAX_FIREWORKS;
         const i3 = idx * 3;
 
-        // Spherical golden firework distribution
         const theta = Math.random() * Math.PI * 2;
         const phi = Math.acos(2 * Math.random() - 1);
-        const speed = 2.2 + Math.random() * 4.8;
+        const speed = 2.2 + Math.random() * 4.9;
 
         fwPos[i3] = origin.x;
         fwPos[i3 + 1] = origin.y;
         fwPos[i3 + 2] = origin.z;
 
         fwVel[i3] = Math.sin(phi) * Math.cos(theta) * speed;
-        fwVel[i3 + 1] = Math.cos(phi) * speed + 1.3;
+        fwVel[i3 + 1] = Math.cos(phi) * speed + 1.35;
         fwVel[i3 + 2] = Math.sin(phi) * Math.sin(theta) * speed;
 
-        const maxL = 0.85 + Math.random() * 0.95;
+        const maxL = 0.9 + Math.random() * 0.95;
         fwLife[idx] = maxL;
         fwMaxLife[idx] = maxL;
-        fwSize[idx] = 1.25 + Math.random() * 1.9;
+        fwSize[idx] = 1.2 + Math.random() * 1.85;
         fwAlpha[idx] = 1.0;
 
         const roll = Math.random();
@@ -294,18 +363,29 @@ export function createSnowAndEffectsSystem(
         fwColor[i3 + 2] = col[2];
       }
     },
-    update(elapsed: number, delta: number, snowDensity: number, themeId: ThemeId) {
+    update(elapsed: number, delta: number, snowDensity: number, wind: number, themeId: ThemeId) {
       currentTheme = themeId;
       const dt = Math.min(delta, 0.05);
       const { activeCount, windStrength, fallSpeedMultiplier } = getSnowParameters(
         snowDensity,
-        MAX_SNOW
+        MAX_SNOW,
+        wind
       );
       snowGeo.setDrawRange(0, activeCount);
 
-      // Update active snowflakes with horizontal wind drift and cursor repulsion physics
-      const windX = Math.sin(elapsed * 0.35) * windStrength * 0.7 + windStrength * 0.45;
-      const windZ = Math.cos(elapsed * 0.28) * windStrength * 0.35;
+      const palette = THEME_PALETTES[themeId];
+      targetGlowColor.setRGB(palette.primary[0], palette.primary[1], palette.primary[2]);
+      snowMat.uniforms.uTime.value = elapsed;
+      snowMat.uniforms.uTreeGlowColor.value.lerp(targetGlowColor, 1 - Math.exp(-3.8 * dt));
+
+      // Multi-frequency atmospheric winter wind gusts
+      const gustX =
+        Math.sin(elapsed * 0.32) * windStrength * 0.72 +
+        Math.cos(elapsed * 0.71) * windStrength * 0.28 +
+        windStrength * 0.36;
+      const gustZ =
+        Math.cos(elapsed * 0.27) * windStrength * 0.4 +
+        Math.sin(elapsed * 0.58) * windStrength * 0.18;
       const damping = Math.exp(-3.4 * dt);
 
       for (let i = 0; i < activeCount; i++) {
@@ -314,7 +394,6 @@ export function createSnowAndEffectsSystem(
         let y = snowPos[i3 + 1];
         let z = snowPos[i3 + 2];
 
-        // Cursor repulsion field pushes snowflakes gently away
         if (cursorActive) {
           const rep = computeSnowRepulsion(
             x,
@@ -323,8 +402,8 @@ export function createSnowAndEffectsSystem(
             cursorWorld.x,
             cursorWorld.y,
             cursorWorld.z,
-            3.6,
-            9.5 * dt
+            3.7,
+            9.6 * dt
           );
           if (rep.repelled) {
             snowVel[i3] += rep.vx;
@@ -333,17 +412,21 @@ export function createSnowAndEffectsSystem(
           }
         }
 
-        // Decay repulsion momentum
         snowVel[i3] *= damping;
         snowVel[i3 + 1] *= damping;
         snowVel[i3 + 2] *= damping;
 
-        const swirl = Math.sin(elapsed * 1.1 + snowDriftPhase[i]) * 0.45;
-        x += (windX + swirl + snowVel[i3]) * dt;
-        y += (-snowBaseFall[i] * fallSpeedMultiplier + snowVel[i3 + 1]) * dt;
-        z += (windZ + Math.cos(elapsed * 0.9 + snowDriftPhase[i]) * 0.35 + snowVel[i3 + 2]) * dt;
+        // Organic multi-frequency sinusoidal float so flakes weave naturally instead of dropping straight
+        const p = snowDriftPhase[i];
+        const f = snowDriftFreq[i];
+        const flutterX = Math.sin(elapsed * f + p) * 0.48 + Math.cos(elapsed * (f * 1.9) + p * 1.6) * 0.22;
+        const flutterZ = Math.cos(elapsed * (f * 0.85) + p * 1.3) * 0.42 + Math.sin(elapsed * (f * 1.7) + p) * 0.18;
+        const updraft = Math.sin(elapsed * (f * 0.6) + p * 2.1) * 0.14;
 
-        // Wrap vertically and horizontally seamlessly
+        x += (gustX + flutterX + snowVel[i3]) * dt;
+        y += (-snowBaseFall[i] * fallSpeedMultiplier + updraft + snowVel[i3 + 1]) * dt;
+        z += (gustZ + flutterZ + snowVel[i3 + 2]) * dt;
+
         if (y < SNOW_BOTTOM_Y) {
           y = SNOW_TOP_Y;
           x = (Math.random() - 0.5) * SNOW_BOUNDS_XZ * 2;
@@ -395,7 +478,7 @@ export function createSnowAndEffectsSystem(
         const t = Math.max(0, fwLife[i] / fwMaxLife[i]);
         const i3 = i * 3;
         fwVel[i3] *= Math.exp(-1.5 * dt);
-        fwVel[i3 + 1] = fwVel[i3 + 1] * Math.exp(-1.2 * dt) - 3.6 * dt; // Gravity arc
+        fwVel[i3 + 1] = fwVel[i3 + 1] * Math.exp(-1.2 * dt) - 3.6 * dt;
         fwVel[i3 + 2] *= Math.exp(-1.5 * dt);
 
         fwPos[i3] += fwVel[i3] * dt;
