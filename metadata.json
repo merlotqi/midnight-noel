@@ -1,0 +1,8 @@
+{
+  "name": "Midnight Noël — Interactive 3D Christmas Experience",
+  "description": "A cinematic 3D winter wonderland featuring an interactive spiraling particle Christmas tree, drifting aurora borealis, physics-driven snowfall, and floating wishing lanterns.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
